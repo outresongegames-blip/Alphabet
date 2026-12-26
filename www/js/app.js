@@ -46,29 +46,53 @@ const Audio_ = {
   vol(kind) { return S.settings.muted ? 0 : S.settings[kind]; },
   path(key) { return `assets/audio/${LANG}/${key}.mp3`; },
   has(key) { return !!(MEDIA.audio[LANG] && MEDIA.audio[LANG][key]); },
+  /* Règle : la voix passe toujours en premier.
+     - un bruitage court se joue, puis la voix démarre quand il n'est plus audible ;
+     - un bruitage lancé pendant que quelqu'un parle est joué très bas ;
+     - dès que la voix démarre, tout ce qui sonne encore (bruitage, jingle, musique) est baissé. */
+  fx: new Set(), jing: null, sfxUntil: 0, SFX_MAX: 900,
   sfx(name) {
     const v = this.vol('sfx'); if (!v) return;
     const list = MEDIA.audio.sfx && MEDIA.audio.sfx[name];
     if (!list) return;
-    const a = new Audio(`assets/audio/sfx/${pick(list)}.mp3`); a.volume = v; a.play().catch(() => {});
+    const f = pick(list), talking = this.speaking();
+    const a = new Audio(`assets/audio/sfx/${f}.mp3`); a.base = v; a.volume = v * (talking ? 0.2 : 1);
+    this.fx.add(a); a.onended = a.onerror = () => this.fx.delete(a);
+    a.play().catch(() => this.fx.delete(a));
+    const d = Math.min(this.SFX_MAX, (MEDIA.dur && MEDIA.dur[f]) || 300);
+    this.sfxUntil = Math.max(this.sfxUntil, performance.now() + d + 80);
   },
-  /* Une seule voix à la fois. keys : liste de clés de fichiers ; fallback : texte lu par la voix de l'appareil si un fichier manque. */
+  speaking() { return !!this.voice || !!this.ttsOn; },
+  mix() { // niveaux de tout ce qui accompagne la voix
+    const talk = this.speaking();
+    this.fx.forEach((a) => { if (talk) a.volume = a.base * 0.2; });
+    if (this.jing) this.jing.volume = this.jing.base * (talk ? 0.2 : 1);
+    if (this.music) this.music.volume = this.vol('music') * (talk || this.jing ? 0.12 : 0.45);
+  },
+  /* Une seule voix à la fois. keys : liste de clés de fichiers ; fallback : texte lu par la voix de l'appareil si un fichier manque.
+     La promesse rend true si tout a été dit, false si une autre voix a pris la place. */
   say(keys, fallback) {
     this.stopVoice();
     if (!Array.isArray(keys)) keys = [keys];
     this.voiceQueue = keys.filter(Boolean).map((k, i) => ({ k, t: i === keys.length - 1 ? fallback : null }));
-    return new Promise((res) => { this._onDone = res; this._next(); });
+    const t = this._vt;
+    const start = () => { if (t !== this._vt) return; const w = this.sfxUntil - performance.now(); if (w > 10) setTimeout(start, w); else this._next(); };
+    return new Promise((res) => { this._onDone = res; setTimeout(start, 0); });
   },
+  /* consigne d'accueil d'un écran : ne coupe jamais l'enfant s'il a déjà commencé */
+  hint(name, fb, ms = 300) { const t = this._vt; this.later(() => { if (t === this._vt) plume(name, fb); }, ms); },
   _next() {
     const it = this.voiceQueue.shift();
-    if (!it) { this.voice = null; this.duck(false); const r = this._onDone; this._onDone = null; r && r(); return; }
+    if (!it) { this.voice = null; this.mix(); const r = this._onDone; this._onDone = null; r && r(true); return; }
     const v = this.vol('voice');
     if (!v) { this.voiceQueue = []; this._next(); return; }
     if (!this.has(it.k)) { const t = this._vt; this.tts(it.t, () => { if (t === this._vt) this._next(); }); return; }
-    const a = new Audio(this.path(it.k)); a.volume = v; this.voice = a; this.duck(true);
-    a.onended = () => this._next();
-    a.onerror = () => this.tts(it.t, () => this._next());
-    a.play().catch(() => this._next());
+    const a = new Audio(this.path(it.k)); a.volume = v; this.voice = a; this.mix();
+    const t = this._vt; let once = false;
+    const step = (f) => () => { if (once || t !== this._vt) return; once = true; f(); };
+    a.onended = step(() => this._next());
+    a.onerror = step(() => { this.voice = null; this.tts(it.t, () => { if (t === this._vt) this._next(); }); });
+    a.play().catch(step(() => this._next()));
   },
   tts(text, done) {
     if (!text || !('speechSynthesis' in window) || !this.vol('voice')) { done(); return; }
@@ -76,31 +100,36 @@ const Audio_ = {
     u.lang = LANG === 'ar' ? 'ar-SA' : 'fr-FR'; u.rate = 0.9; u.volume = this.vol('voice');
     const v = speechSynthesis.getVoices().find((x) => x.lang.startsWith(LANG));
     if (v) u.voice = v;
-    u.onend = done; u.onerror = done;
+    this.ttsOn = true; this.mix(); u.onend = u.onerror = () => { this.ttsOn = false; this.mix(); done(); };
     speechSynthesis.speak(u);
   },
-  stopVoice() {
-    this._vt = (this._vt || 0) + 1; this._onDone = null;
-    this.voiceQueue = [];
+  stopVoice(leaving) {
+    this._vt = (this._vt || 0) + 1; this.voiceQueue = [];
     if (this.voice) { this.voice.onended = null; this.voice.onerror = null; this.voice.pause(); this.voice = null; }
     if ('speechSynthesis' in window) speechSynthesis.cancel();
-    this.duck(false);
-    const r = this._onDone; this._onDone = null; r && r();
+    this.ttsOn = false; this.mix();
+    const r = this._onDone; this._onDone = null;
+    if (r && !leaving) r(false); // en quittant l'écran, la suite prévue est abandonnée
   },
   playMusic(key, loop = true) {
     if (this.musicKey === key && this.music) return;
     this.stopMusic();
     if (!MEDIA.music.includes(key)) return;
-    const a = new Audio(`assets/music/${key}.mp3`); a.loop = loop; a.volume = this.vol('music') * 0.45;
-    this.music = a; this.musicKey = key; a.play().catch(() => {});
+    const a = new Audio(`assets/music/${key}.mp3`); a.loop = loop;
+    this.music = a; this.musicKey = key; this.mix(); a.play().catch(() => {});
   },
   jingle(key) {
-    if (!MEDIA.music.includes(key) || S.settings.muted) return false;
-    const a = new Audio(`assets/music/${key}.mp3`); a.volume = Math.min(1, this.vol('music') * 1.6 + 0.2); this.duck(true);
-    a.onended = () => this.duck(false); a.play().catch(() => this.duck(false)); return true;
+    if (!MEDIA.music.includes(key) || !this.vol('music')) return false;
+    this.stopJingle();
+    const a = new Audio(`assets/music/${key}.mp3`); a.base = Math.min(1, this.vol('music') * 1.4 + 0.1); a.key = key;
+    this.jing = a; this.mix();
+    const end = () => { if (this.jing === a) { this.jing = null; this.mix(); } };
+    a.onended = end; a.onerror = end; a.play().catch(end);
+    if (key !== 'intro') this.sfxUntil = performance.now() + 1600; // on laisse éclater la victoire, puis Plume parle par-dessus la musique baissée
+    return true;
   },
+  stopJingle() { if (this.jing) { const a = this.jing; this.jing = null; a.pause(); this.mix(); } },
   stopMusic() { if (this.music) { this.music.pause(); this.music = null; } this.musicKey = null; },
-  duck(on) { if (this.music) this.music.volume = this.vol('music') * (on ? 0.12 : 0.45); },
   later(fn, ms) { const gen = SCREEN_GEN; const id = setTimeout(() => { this.timers.delete(id); if (gen === SCREEN_GEN) fn(); }, ms); this.timers.add(id); return id; },
   clearTimers() { this.timers.forEach(clearTimeout); this.timers.clear(); }
 };
@@ -140,7 +169,7 @@ const Confetti = {
     if (this.p.length) requestAnimationFrame(() => this.loop()); else { this.run = false; x.clearRect(0, 0, this.c.width, this.c.height); }
   }
 };
-function celebrate(n) { A.sfx('reussite'); Confetti.fire(n); plumePose('cheering'); }
+function celebrate(n, big) { if (!big || !A.jingle('victoire')) A.sfx(big ? 'fanfare' : 'reussite'); Confetti.fire(n); plumePose('cheering'); }
 
 /* ---------------- navigation ---------------- */
 const stage = () => $('#stage');
@@ -160,13 +189,13 @@ function musicFor(name) {
 function go(name, arg) {
   SCREEN_GEN++;
   if (current && current.stop) current.stop();
-  A.stopVoice(); A.clearTimers();
+  A.stopVoice(true); A.clearTimers(); if (!(A.jing && A.jing.key === 'intro' && name === 'home')) A.stopJingle();
   stage().innerHTML = ''; stage().className = 'screen-' + name;
   const isHome = name === 'home' || name === 'lang';
   $('#topbar').classList.toggle('hidden', isHome);
   $('#screen-title').textContent = isHome ? '' : (T.games[name] || T[name] || '');
-  current = SCREENS[name](arg) || {};
   if (!isHome) A.sfx('glisse');
+  current = SCREENS[name](arg) || {};
   A.playMusic(musicFor(name));
   if (name === 'songs') A.stopMusic();
 }
@@ -221,7 +250,7 @@ function holdToOpen(btn, fn) {
   btn.addEventListener('click', () => { if (!btn.classList.contains('holding')) toast(T.parentsHold); });
 }
 function toast(msg) { const t = el('div', 'toast', msg); document.body.append(t); setTimeout(() => t.remove(), 2200); }
-function toggleMute() { S.settings.muted = !S.settings.muted; save(); if (S.settings.muted) { A.stopVoice(); A.stopMusic(); } $('#sound-img').src = `assets/img/ui/${S.settings.muted ? 'son_coupe' : 'son_actif'}.webp`; }
+function toggleMute() { S.settings.muted = !S.settings.muted; save(); if (S.settings.muted) { A.stopVoice(); A.stopJingle(); A.fx.forEach((a) => a.pause()); A.fx.clear(); A.stopMusic(); } $('#sound-img').src = `assets/img/ui/${S.settings.muted ? 'son_coupe' : 'son_actif'}.webp`; }
 
 /* ---------------- 1. Abécédaire ---------------- */
 SCREENS.cards = () => {
@@ -236,7 +265,7 @@ SCREENS.cards = () => {
     grid.append(c);
   });
   s.append(grid);
-  A.later(() => plume('abecedaire_consigne', ''), 300);
+  A.hint('abecedaire_consigne', '');
 };
 
 function openLetter(L) {
@@ -365,7 +394,7 @@ SCREENS.trace = (startIdx) => {
       const L = C.letters[idx]; const isNew = star(L.id, 'trace');
       A.say([pick(['trace_bravo_1', 'trace_bravo_2']).replace(/^/, LANG === 'ar' ? 'ar_plume_' : 'voix_plume_')].concat(isNew ? [(LANG === 'ar' ? 'ar_plume_' : 'voix_plume_') + 'album_nouveau'] : []), T.traceDone);
       A.later(() => showNext(), 1200);
-    } else if (cov >= 0.72) { msg(T.traceAlmost); plume('trace_encore', T.traceAlmost); A.sfx('erreur_douce'); A.later(clear, 1500); }
+    } else if (cov >= 0.72) { msg(T.traceAlmost); A.sfx('erreur_douce'); plume('trace_encore', T.traceAlmost); A.later(clear, 1500); }
   }
   function showNext() {
     const b = el('div', 'overlay-win', `<img src="assets/img/plume/cheering.webp" alt=""><div><button class="pill p-green big o-next">${T.next} ▶</button><button class="pill p-grey big o-again">↻ ${T.again}</button></div>`);
@@ -385,7 +414,7 @@ SCREENS.trace = (startIdx) => {
   s.querySelectorAll('.brush').forEach((b, i) => { if (!i) b.classList.add('on'); b.onclick = () => { s.querySelectorAll('.brush').forEach((z) => z.classList.remove('on')); b.classList.add('on'); brush = b.dataset.b; if (brush === 'sparkles') { A.sfx('etincelles'); plume('trace_etoiles'); } else if (brush === 'bubbles') { A.sfx('bulle'); plume('trace_bulles'); } else A.sfx('clic'); }; });
   const ro = new ResizeObserver(() => setup()); ro.observe(board);
   document.fonts.ready.then(() => setup());
-  A.later(() => plume('trace_consigne', T.traceStart), 300);
+  A.hint('trace_consigne', T.traceStart);
   return { stop() { ro.disconnect(); }, rebuild: () => build() };
 };
 
@@ -418,7 +447,7 @@ SCREENS.bubbles = () => {
       b.popped = true; A.sfx('bulle'); b.el.classList.add('popping'); score += 10; found++;
       s.querySelector('.b-score').textContent = score; s.querySelectorAll('.b-progress i')[found - 1].classList.add('on');
       setTimeout(() => { b.el.remove(); list = list.filter((z) => z !== b); }, 260);
-      if (found >= GOAL) { star(target.id, 'found'); celebrate(80); A.jingle('victoire'); plume('bulles_fin'); running = false; A.later(() => { running = true; round(); }, 2600); }
+      if (found >= GOAL) { star(target.id, 'found'); running = false; celebrate(80, true); plume('bulles_fin').then(() => A.later(() => { running = true; round(); }, 700)); }
       else if (found === 2) plume('bulles_super');
     } else { A.sfx('erreur_douce'); b.el.classList.remove('wobble'); void b.el.offsetWidth; b.el.classList.add('wobble'); sayLetter(b.L); }
   }
@@ -460,8 +489,7 @@ SCREENS.puzzle = () => {
       if (filled === letters.length) {
         const slots = s.querySelector('.pz-slots'); slots.classList.add('won');
         if (LANG === 'ar') slots.innerHTML = `<div class="ar-word">${w.w}</div>`;
-        celebrate(60); A.say([(LANG === 'ar' ? 'ar_plume_' : 'voix_plume_') + 'puzzle_bravo', w.a], w.w);
-        A.later(() => { i++; load(); }, 3200);
+        const won = w; celebrate(60); A.say([(LANG === 'ar' ? 'ar_plume_' : 'voix_plume_') + 'puzzle_bravo', w.a], w.w).then(() => A.later(() => { if (w === won) { i++; load(); } }, 900));
       }
     } else { A.sfx('erreur_douce'); b.classList.remove('wobble'); void b.offsetWidth; b.classList.add('wobble'); }
   }
@@ -499,18 +527,20 @@ SCREENS.memory = () => {
   }
   function flip(c, d) {
     if (lock || c.classList.contains('up')) return;
-    c.classList.add('up'); A.sfx('carte'); d.say();
+    c.classList.add('up'); A.sfx('carte'); const said = d.say();
     if (!first) { first = { c, d }; return; }
     const f = first; first = null;
     if (f.d.id === d.id) {
       pairs++; s.querySelector('.m-n').textContent = pairs; f.c.classList.add('done'); c.classList.add('done');
-      A.later(() => { A.sfx('reussite'); if (pairs < N) plume('memory_paire'); }, 500);
-      if (pairs === N) A.later(() => { celebrate(100); A.jingle('victoire'); plume('memory_bravo'); }, 1100);
+      said.then((ok) => {
+        if (!ok) return; // l'enfant a déjà retourné une autre carte
+        if (pairs === N) { celebrate(100, true); plume('memory_bravo'); } else { A.sfx('reussite'); plume('memory_paire'); }
+      });
     } else { lock = true; A.later(() => { f.c.classList.remove('up'); c.classList.remove('up'); lock = false; }, 1000); }
   }
   s.querySelectorAll('.seg button').forEach((b) => (b.onclick = () => { mode = b.dataset.m; A.sfx('clic'); start(); }));
   s.querySelector('.m-shuffle').onclick = () => { A.sfx('clic'); start(); };
-  start(); A.later(() => plume('memory_consigne'), 300);
+  start(); A.hint('memory_consigne');
 };
 
 /* ---------------- 6. Syllabes ---------------- */
@@ -524,8 +554,8 @@ SCREENS.syllables = () => {
     const cs = (x) => S.settings.upper ? x : x.toLowerCase();
     const upd = () => { s.querySelector('.sc').textContent = cs(c); s.querySelector('.sv').textContent = cs(v); s.querySelector('.sr').textContent = cs(c + v);
       s.querySelectorAll('.k-c button').forEach((b) => b.classList.toggle('on', b.dataset.k === c)); s.querySelectorAll('.k-v button').forEach((b) => b.classList.toggle('on', b.dataset.k === v)); };
-    const play = () => { A.sfx('etincelles'); A.say('voix_syllabe_' + (c + (v === 'Y' ? 'I' : v)).toLowerCase(), (c + v).toLowerCase()); };
-    s.querySelectorAll('.k-c button').forEach((b) => (b.onclick = () => { c = b.dataset.k; upd(); A.sfx('clic'); A.say('voix_lettre_' + c.toLowerCase(), c); }));
+    const play = () => { A.say('voix_syllabe_' + (c + (v === 'Y' ? 'I' : v)).toLowerCase(), (c + v).toLowerCase()); };
+    s.querySelectorAll('.k-c button').forEach((b) => (b.onclick = () => { c = b.dataset.k; upd(); A.say('voix_lettre_' + c.toLowerCase(), c); }));
     s.querySelectorAll('.k-v button').forEach((b) => (b.onclick = () => { v = b.dataset.k; upd(); play(); }));
     s.querySelector('.s-play').onclick = play;
     s.querySelectorAll('.keys button').forEach((b) => (b.textContent = cs(b.dataset.k)));
@@ -536,44 +566,54 @@ SCREENS.syllables = () => {
       <div class="syl-mid"><div class="syl-big"></div><div class="keys k-h">${C.syl.harakat.map((x, i) => `<button data-i="${i}"><span class="hk">ـ${x[1]}</span><small>${x[2]}</small></button>`).join('')}</div><button class="pill p-orange big s-play">🔊 ${T.sylPlay}</button></div></div>`;
     const form = () => L.id === 'alif' ? { fatha: 'أَ', kasra: 'إِ', damma: 'أُ' }[h[0]] : L.g + h[1];
     const upd = () => { s.querySelector('.syl-big').textContent = form(); s.querySelectorAll('.k-c button').forEach((b) => b.classList.toggle('on', C.letters[b.dataset.i] === L)); s.querySelectorAll('.k-h button').forEach((b) => b.classList.toggle('on', C.syl.harakat[b.dataset.i] === h)); };
-    const play = () => { A.sfx('etincelles'); A.say(`ar_syl_${L.id}_${h[0]}`, form()); };
+    const play = () => { A.say(`ar_syl_${L.id}_${h[0]}`, form()); };
     s.querySelectorAll('.k-c button').forEach((b) => (b.onclick = () => { L = C.letters[b.dataset.i]; upd(); play(); }));
     s.querySelectorAll('.k-h button').forEach((b) => (b.onclick = () => { h = C.syl.harakat[b.dataset.i]; upd(); play(); }));
     s.querySelector('.s-play').onclick = play; upd();
   }
-  A.later(() => plume('syllabes_consigne'), 300);
+  A.hint('syllabes_consigne');
 };
 
 /* ---------------- 7. Micro rigolo ---------------- */
 SCREENS.voice = () => {
   const s = stage();
   const words = C.letters.flatMap((L) => wordsWithImg(L));
-  let w = pick(words), buffer = null, rec = null, stream = null, src = null, stopT;
+  let w = pick(words), buffer = null, rec = null, stream = null, src = null, stopT, busy = false, left = false;
   s.innerHTML = `<div class="mic"><div class="mic-word"><figure><img alt=""><figcaption></figcaption></figure><button class="round-btn mw-next"><img src="assets/img/ui/${LANG === 'ar' ? 'precedent' : 'suivant'}.webp" alt=""></button></div>
     <div class="mic-center"><button class="mic-btn">🎤</button><p class="mic-msg">${T.micTap}</p></div>
     <div class="mic-fx">${[['normal', '🙂', T.fxNormal], ['owl', '🦉', T.fxOwl], ['robot', '🤖', T.fxRobot], ['bear', '🐻', T.fxBear]].map(([k, e, l]) => `<button class="fx" data-fx="${k}" disabled>${e}<span>${l}</span></button>`).join('')}</div></div>`;
   const msg = (t) => (s.querySelector('.mic-msg').textContent = t);
-  const showWord = () => { s.querySelector('figure img').src = imgSrc(w.img); s.querySelector('figcaption').textContent = w.w; sayWord(w); };
+  const showWord = () => { s.querySelector('figure img').src = imgSrc(w.img); s.querySelector('figcaption').textContent = w.w; return sayWord(w); };
   s.querySelector('.mw-next').onclick = () => { w = pick(words); A.sfx('clic'); showWord(); };
   const stopStream = () => { if (stream) { stream.getTracks().forEach((t) => t.stop()); stream = null; } };
   async function record() {
     A.init(); A.stopVoice();
     if (rec && rec.state === 'recording') { rec.stop(); return; }
+    if (busy) return; busy = true;
+    try { await startRec(); } finally { busy = false; }
+  }
+  async function startRec() {
+    stopSrc();
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || !window.MediaRecorder) { msg(T.micNone); return; }
     try { stream = await navigator.mediaDevices.getUserMedia({ audio: true }); }
     catch (e) { msg(T.micDenied); return; }
+    if (left) { stopStream(); return; }
+    A.sfx('micro'); await new Promise((r) => setTimeout(r, 600)); // le signal sonne avant, pour ne pas être enregistré
+    if (left) { stopStream(); return; }
+    A.stopVoice();
     const chunks = []; rec = new MediaRecorder(stream);
     rec.ondataavailable = (e) => chunks.push(e.data);
     rec.onstop = async () => {
-      clearTimeout(stopT); stopStream(); s.querySelector('.mic-btn').classList.remove('rec');
+      clearTimeout(stopT); stopStream(); if (left) return; s.querySelector('.mic-btn').classList.remove('rec');
       try { buffer = await A.ctx.decodeAudioData(await new Blob(chunks).arrayBuffer()); msg(T.micDone); s.querySelectorAll('.fx').forEach((b) => (b.disabled = false)); A.sfx('reussite'); }
       catch (e) { msg(T.micTap); }
     };
-    rec.start(); A.sfx('micro'); s.querySelector('.mic-btn').classList.add('rec'); msg(T.micRec);
+    rec.start(); s.querySelector('.mic-btn').classList.add('rec'); msg(T.micRec);
     stopT = setTimeout(() => rec && rec.state === 'recording' && rec.stop(), 3500);
   }
+  const stopSrc = () => { if (src) { src.onended = null; try { src.stop(); } catch (e) {} src = null; } };
   function playFx(fx) {
-    if (!buffer) return; if (src) try { src.stop(); } catch (e) {}
+    if (!buffer || busy || (rec && rec.state === 'recording')) return; stopSrc(); A.stopVoice(); A.fx.forEach((a) => a.pause()); A.fx.clear();
     const ctx = A.ctx; src = ctx.createBufferSource(); src.buffer = buffer;
     const out = ctx.createGain(); out.gain.value = Math.max(0.2, A.vol('voice')); out.connect(ctx.destination);
     if (fx === 'owl') src.playbackRate.value = 1.55;
@@ -589,8 +629,8 @@ SCREENS.voice = () => {
   }
   s.querySelector('.mic-btn').onclick = record;
   s.querySelectorAll('.fx').forEach((b) => (b.onclick = () => playFx(b.dataset.fx)));
-  showWord(); A.later(() => plume('micro_consigne'), 900);
-  return { stop() { try { if (rec && rec.state === 'recording') rec.stop(); } catch (e) {} stopStream(); clearTimeout(stopT); if (src) try { src.stop(); } catch (e) {} } };
+  showWord().then((ok) => ok && A.hint('micro_consigne', undefined, 400));
+  return { stop() { left = true; try { if (rec && rec.state === 'recording') rec.stop(); } catch (e) {} stopStream(); clearTimeout(stopT); stopSrc(); } };
 };
 
 /* ---------------- 8. Gommettes ---------------- */
@@ -622,7 +662,7 @@ SCREENS.stickers = () => {
     S.drawings.unshift({ d: cv.toDataURL('image/jpeg', 0.72), t: Date.now() }); S.drawings = S.drawings.slice(0, 12); save();
     A.sfx('photo'); scene.classList.add('flash'); setTimeout(() => scene.classList.remove('flash'), 400); plume('gommettes_photo'); Confetti.fire(50);
   };
-  A.later(() => plume('gommettes_consigne'), 300);
+  A.hint('gommettes_consigne');
 };
 
 /* ---------------- 9. Quiz ---------------- */
@@ -654,7 +694,7 @@ SCREENS.quiz = () => {
   function end() {
     grid.innerHTML = `<div class="qz-end"><img src="assets/img/ui/trophee.webp" alt=""><h2>${T.quizEnd} ${stars} ${T.stars} !</h2><button class="pill p-green big">↻ ${T.again}</button></div>`;
     grid.querySelector('button').onclick = () => { q = 0; stars = 0; s.querySelector('.qz-s').textContent = 0; next(); };
-    celebrate(120); if (!A.jingle('victoire')) A.sfx('fanfare'); plume('quiz_fin');
+    celebrate(120, true); plume('quiz_fin');
   }
   s.querySelector('.qz-ask').onclick = () => A.say(keyQuiz(target), target.name);
   next();
@@ -670,14 +710,14 @@ SCREENS.songs = () => {
   const ls = s.querySelector('.song-list');
   list.forEach((x, i) => { const b = el('button', 'song', `<span class="sp">▶</span><span>${x.title}</span>`); b.onclick = () => play(i); ls.append(b); });
   function play(i) {
-    if (audio) audio.pause();
+    A.stopVoice(); if (audio) audio.pause();
     ls.querySelectorAll('.song').forEach((b, k) => { b.classList.toggle('on', k === i && cur !== i); b.querySelector('.sp').textContent = k === i && cur !== i ? '⏸' : '▶'; });
     if (cur === i) { cur = -1; s.querySelector('.song-plume').classList.remove('dance'); return; }
     cur = i; audio = new Audio(`assets/music/${list[i].file}.mp3`); audio.volume = Math.max(0.3, A.vol('music')); audio.play().catch(() => {});
     s.querySelector('.song-plume').classList.add('dance');
     audio.onended = () => { cur = -1; s.querySelector('.song-plume').classList.remove('dance'); ls.querySelectorAll('.song').forEach((b) => { b.classList.remove('on'); b.querySelector('.sp').textContent = '▶'; }); };
   }
-  A.later(() => plume('comptines_consigne'), 300);
+  A.hint('comptines_consigne');
   return { stop() { if (audio) audio.pause(); } };
 };
 
@@ -694,7 +734,7 @@ SCREENS.album = () => {
     if (!S.drawings.length) { body.innerHTML = `<p class="empty-msg">${T.albumNone}</p>`; return; }
     S.drawings.forEach((d, i) => { const c = el('figure', 'al-dr', `<img src="${d.d}" alt=""><a class="pill p-blue" download="alphabet-magique-${i + 1}.jpg" href="${d.d}">⬇ ${T.download}</a>`); body.append(c); }); };
   s.querySelectorAll('.seg button').forEach((b) => (b.onclick = () => { s.querySelectorAll('.seg button').forEach((x) => x.classList.toggle('on', x === b)); A.sfx('page'); b.dataset.t === 'l' ? letters() : drawings(); }));
-  letters(); A.later(() => plume('album_consigne'), 300);
+  letters(); A.hint('album_consigne');
 };
 
 /* ---------------- Espace parents ---------------- */
@@ -714,7 +754,7 @@ function openParents() {
     <button class="pill p-red p-reset">${T.reset}</button></div>`;
   const q = (x) => m.querySelector(x);
   q('.p-lang').value = LANG; q('.p-lang').onchange = (e) => { m.remove(); setLang(e.target.value); go('home'); };
-  m.querySelectorAll('input[type=range]').forEach((r) => { r.value = S.settings[r.dataset.k]; r.oninput = () => { S.settings[r.dataset.k] = +r.value; save(); if (r.dataset.k === 'music') A.duck(false); if (r.dataset.k === 'sfx') A.sfx('clic'); }; });
+  m.querySelectorAll('input[type=range]').forEach((r) => { r.value = S.settings[r.dataset.k]; r.oninput = () => { S.settings[r.dataset.k] = +r.value; save(); if (r.dataset.k === 'music') A.mix(); if (r.dataset.k === 'sfx') A.sfx('clic'); }; });
   q('.p-reset').onclick = () => { if (confirm(T.resetConfirm)) { S.prog = { fr: {}, ar: {} }; S.drawings = []; save(); m.remove(); go('home'); } };
   q('.close-x').onclick = () => m.remove();
   document.body.append(m);
@@ -730,7 +770,7 @@ function initTop() {
     const name = stage().className.replace('screen-', ''); go(name);
   };
   $('#sound-img').src = `assets/img/ui/${S.settings.muted ? 'son_coupe' : 'son_actif'}.webp`;
-  document.addEventListener('visibilitychange', () => { if (document.hidden) { A.stopVoice(); if (A.music) A.music.pause(); } else if (A.music) A.music.play().catch(() => {}); });
+  document.addEventListener('visibilitychange', () => { if (document.hidden) { A.stopVoice(); A.stopJingle(); if (A.music) A.music.pause(); } else if (A.music) A.music.play().catch(() => {}); });
   addEventListener('keydown', (e) => { // clavier : une lettre ouvre sa carte dans l'abécédaire
     if (LANG !== 'fr' || !stage().classList.contains('screen-cards') || document.querySelector('.modal')) return;
     const L = C.letters.find((x) => x.g === e.key.toUpperCase()); if (L) openLetter(L);
