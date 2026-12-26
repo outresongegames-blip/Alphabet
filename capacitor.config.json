@@ -1,0 +1,6 @@
+{
+  "appId": "com.outresonge.alphabetmagique",
+  "appName": "Alphabet Magique",
+  "webDir": "www",
+  "android": { "backgroundColor": "#7c3aed" }
+}
