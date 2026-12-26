@@ -1,0 +1,38 @@
+L'Alphabet Magique — version 2 (français + arabe)
+================================================
+
+Ouvrir l'app
+------------
+Double-clique sur index.html : elle s'ouvre dans le navigateur et marche sans internet.
+Pour l'installer sur un téléphone (mode hors ligne complet), il faut la servir en http(s),
+par exemple via GitHub Pages, puis « Ajouter à l'écran d'accueil ».
+Pour un APK Android : emballer ce dossier avec Capacitor (dossier web = ce dossier).
+
+Contenu
+-------
+- 10 jeux + album : abécédaire, tracé, bulles, puzzle de mots, memory, syllabes / harakat,
+  micro (effet robot), gommettes, quiz, comptines.
+- Deux langues complètes : français (26 lettres, 132 mots) et arabe (28 lettres, 105 mots, de droite à gauche).
+  Le choix se fait au premier lancement, puis dans l'espace parents (appui long 2,5 s sur la roue dentée).
+- Voix : ElevenLabs (Clémence et Philippine en français, Habibah et Salama en arabe).
+- Bruitages : ElevenLabs.
+- Musiques et comptines : Google Flow Music (un fond par jeu, 4 comptines FR, 2 nachids AR, berceuse,
+  générique, jingle de victoire).
+- Images des mots et icônes : Meta AI, détourées.
+
+Dossiers
+--------
+assets/audio/fr, assets/audio/ar   voix
+assets/audio/sfx                   bruitages
+assets/music                       musiques et comptines
+assets/img/mots                    images des mots
+assets/img/tiles                   icônes de l'accueil
+assets/img/plume                   Plume le hibou
+js/content.js                      lettres et mots (FR et AR)
+js/i18n.js                         textes de l'interface
+
+À vérifier avant publication
+----------------------------
+- Écouter les comptines (surtout les deux nachids arabes) et quelques voix arabes.
+- Faire relire la version arabe par un arabophone.
+- Politique de confidentialité et fiche store : à faire plus tard.
